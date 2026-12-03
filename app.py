@@ -1167,7 +1167,6 @@ _clt_cache = {
 }
 _mco_cache = {
     "endpoint": "https://api.goaa.aero/wait-times/checkpoint/MCO",
-    "key": os.getenv("MCO_API_KEY", "8eaac7209c824616a8fe58d22268cd59"),
     "version": os.getenv("MCO_API_VERSION", "140"),
 }
 logging.basicConfig(
@@ -2123,9 +2122,7 @@ def compute_airport_trends(window_minutes: int = 30) -> Dict[str, Dict]:
     old_end = now - timedelta(minutes=window_minutes - 5)
     trends: Dict[str, Dict] = {}
     try:
-        conn = sqlite3.connect(DB_PATH)
-        cur = conn.cursor()
-        cur.execute(
+        observations = _wait_db_rows(
             """
             SELECT airport_code, checkpoint, lane_type, wait_minutes, captured_at
             FROM samples
@@ -2133,8 +2130,6 @@ def compute_airport_trends(window_minutes: int = 30) -> Dict[str, Dict]:
             """,
             (old_start.isoformat(),),
         )
-        observations = cur.fetchall()
-        conn.close()
         buckets = {}
         for code, checkpoint, lane_type, value, timestamp in observations:
             if _arrival_normalized_lane_type({"checkpoint": checkpoint, "lane_type": lane_type}) != "STANDARD":
@@ -2549,13 +2544,20 @@ def normalize_hourly_forecast(code: str, current_standard: float) -> List[Dict]:
     return rows
 
 
+def required_feed_key(name: str) -> str:
+    key = os.environ.get(name, "").strip()
+    if not key:
+        raise RuntimeError(f"Missing required feed credential: {name}")
+    return key
+
+
 def fetch_mco_rows() -> List[Dict]:
     endpoint = _mco_cache["endpoint"]
     headers = {
         **UA,
         "accept": "application/json, text/plain, */*",
         "content-type": "application/json",
-        "api-key": _mco_cache["key"],
+        "api-key": required_feed_key("MCO_API_KEY"),
         "api-version": str(_mco_cache["version"]),
         "referer": "https://flymco.com/",
     }
@@ -2688,7 +2690,14 @@ def normalize_lane_type(raw: str) -> str:
 
 
 def init_db() -> None:
-    conn = sqlite3.connect(DB_PATH)
+    with closing(sqlite3.connect(DB_PATH)) as conn, conn:
+        journal_mode = conn.execute("PRAGMA journal_mode=WAL").fetchone()[0]
+        if journal_mode.lower() != "wal":
+            raise RuntimeError("SQLite did not enable write-ahead logging")
+        _init_db_schema(conn)
+
+
+def _init_db_schema(conn: sqlite3.Connection) -> None:
     cur = conn.cursor()
     cur.execute(
         """
@@ -2834,8 +2843,6 @@ def init_db() -> None:
         ON hourly_wait_aggregates (airport_code, local_date)
         """
     )
-    conn.commit()
-    conn.close()
 
 
 def hourly_aggregate_bucket(airport_code: str, wait_minutes: float, captured_at: str) -> Optional[Dict]:
@@ -2899,28 +2906,31 @@ def update_hourly_aggregates_for_rows(rows: List[Dict]) -> None:
 def db_insert_rows(rows: List[Dict]) -> None:
     if not rows:
         return
-    conn = sqlite3.connect(DB_PATH)
-    cur = conn.cursor()
-    cur.executemany(
-        """
-        INSERT INTO samples (airport_code, checkpoint, wait_minutes, source, captured_at, lane_type)
-        VALUES (?, ?, ?, ?, ?, ?)
-        """,
-        [
-            (
-                r["airport_code"],
-                r["checkpoint"],
-                float(r["wait_minutes"]),
-                r["source"],
-                r["captured_at"],
-                r.get("lane_type", "STANDARD"),
-            )
-            for r in rows
-        ],
-    )
-    conn.commit()
-    conn.close()
-    update_hourly_aggregates_for_rows(rows)
+    with closing(sqlite3.connect(DB_PATH)) as conn, conn:
+        conn.executemany(
+            """
+            INSERT INTO samples (airport_code, checkpoint, wait_minutes, source, captured_at, lane_type)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    r["airport_code"],
+                    r["checkpoint"],
+                    float(r["wait_minutes"]),
+                    r["source"],
+                    r["captured_at"],
+                    r.get("lane_type", "STANDARD"),
+                )
+                for r in rows
+            ],
+        )
+    logger.info("collector_samples_committed rows=%s", len(rows))
+    try:
+        update_hourly_aggregates_for_rows(rows)
+    except sqlite3.OperationalError as exc:
+        if not _is_sqlite_contention(exc):
+            raise
+        logger.warning("collector_history_refresh_deferred database_busy")
 
     # Also store in Supabase for historical analysis
     if SUPABASE_ENABLED:
@@ -2933,20 +2943,17 @@ def db_insert_rows(rows: List[Dict]) -> None:
 def log_page_view(path: str, airport_code: str = None) -> None:
     """Logs a page view to the internal database for tracking accuracy, now with referrer tracking."""
     try:
-        conn = sqlite3.connect(DB_PATH)
-        cur = conn.cursor()
-        cur.execute(
-            "INSERT INTO page_views (path, airport_code, user_agent, referrer, captured_at) VALUES (?, ?, ?, ?, ?)",
-            (
-                path, 
-                airport_code, 
-                request.headers.get("User-Agent"), 
-                request.headers.get("Referer", ""),
-                utc_now().isoformat()
-            ),
-        )
-        conn.commit()
-        conn.close()
+        with closing(sqlite3.connect(DB_PATH, timeout=0.05)) as conn, conn:
+            conn.execute(
+                "INSERT INTO page_views (path, airport_code, user_agent, referrer, captured_at) VALUES (?, ?, ?, ?, ?)",
+                (
+                    path,
+                    airport_code,
+                    request.headers.get("User-Agent"),
+                    request.headers.get("Referer", ""),
+                    utc_now().isoformat()
+                ),
+            )
     except Exception as e:
         logger.error("Failed to log page view: %s", e)
 
@@ -3168,14 +3175,13 @@ def fetch_jax_rows() -> List[Dict]:
 
 _DFW_API = "https://api.dfwairport.mobi/wait-times/checkpoint/DFW"
 _DFW_HEADERS = {
-    "Api-Key": "87856E0636AA4BF282150FCBE1AD63DE",
     "Api-Version": "170",
     "Accept": "application/json",
 }
 
 
 def fetch_dfw_rows() -> List[Dict]:
-    resp = requests.get(_DFW_API, headers={**UA, **_DFW_HEADERS}, timeout=20)
+    resp = requests.get(_DFW_API, headers={**UA, **_DFW_HEADERS, "Api-Key": required_feed_key("DFW_API_KEY")}, timeout=20)
     resp.raise_for_status()
     body = resp.json()
     wait_times = body.get("data", {}).get("wait_times", [])
@@ -3384,7 +3390,7 @@ def fetch_iah_rows() -> List[Dict]:
     url = "https://api.houstonairports.mobi/wait-times/checkpoint/iah"
     resp = requests.get(
         url,
-        headers={**UA, "Api-Key": "9ACB3B733BE94B11A03B6E84CA87E895", "Api-Version": "120", "Accept": "application/json"},
+        headers={**UA, "Api-Key": required_feed_key("IAH_API_KEY"), "Api-Version": "120", "Accept": "application/json"},
         timeout=20,
     )
     resp.raise_for_status()
@@ -3656,7 +3662,7 @@ def fetch_ewr_rows() -> List[Dict]:
             "Origin": "https://www.newarkairport.com",
             "Referer": "https://www.newarkairport.com/security-wait-times",
             "X-Requested-With": "XMLHttpRequest",
-            "api-key": "A6CE0EE926BC408B1E9D6E9EC14A5D64",
+            "api-key": required_feed_key("EWR_API_KEY"),
         },
         timeout=20,
     )
@@ -3706,7 +3712,7 @@ def fetch_lga_rows() -> List[Dict]:
             "Origin": "https://www.laguardiaairport.com",
             "Referer": "https://www.laguardiaairport.com/security-wait-times",
             "X-Requested-With": "XMLHttpRequest",
-            "api-key": "A6CE0EE926BC408B1E9D6E9EC14A5D64",
+            "api-key": required_feed_key("LGA_API_KEY"),
         },
         timeout=20,
     )
@@ -3747,7 +3753,9 @@ def fetch_bos_rows() -> List[Dict]:
     base = "https://embed.zensors.live/api/embeddable-widget/trpc"
     slug = "tSTQVPRW1"
     domain_slug = "BOS"
-    token = "9uBjlxUu2dTQydGHYGtoDYxH5TE0vHOl"
+    token = os.environ.get("BOS_ZENSORS_TOKEN", "").strip()
+    if not token:
+        raise RuntimeError("BOS: missing BOS_ZENSORS_TOKEN")
     journey_source = f"{base}/waitTimeExplorer.update"
 
     init_input = {
@@ -3827,7 +3835,9 @@ def fetch_las_rows() -> List[Dict]:
     base = "https://embed.zensors.live/api/embeddable-widget/trpc"
     slug = "t1LQGTAPA"
     domain_slug = "LAS"
-    token = "3Ll9yq2riLZctX1CZ94FRgLcScJimgXx"
+    token = os.environ.get("LAS_ZENSORS_TOKEN", "").strip()
+    if not token:
+        raise RuntimeError("LAS: missing LAS_ZENSORS_TOKEN")
     wait_source = f"{base}/waitTimeExplorer.update"
 
     init_input = {
@@ -4029,10 +4039,9 @@ def fetch_sfo_rows() -> List[Dict]:
 def fetch_den_rows() -> List[Dict]:
     """DFW-style API for Denver International Airport.
     Endpoint: https://api.denverairport.com/wait-times/checkpoint/DEN
-    Key: 87856E0636AA4BF282150FCBE1AD63DE (Shared with DFW)
     """
     url = "https://api.denverairport.com/wait-times/checkpoint/DEN"
-    resp = requests.get(url, headers={**UA, "Api-Key": "87856E0636AA4BF282150FCBE1AD63DE", "Api-Version": "170"}, timeout=20)
+    resp = requests.get(url, headers={**UA, "Api-Key": required_feed_key("DEN_API_KEY"), "Api-Version": "170"}, timeout=20)
     resp.raise_for_status()
     try:
         body = resp.json()
@@ -4160,27 +4169,46 @@ def collect_once() -> Dict:
     return result
 
 
+# In-process fallback only; cache rows retain their original observation time.
+_last_good_snapshot_rows = ()
+_LIVE_READ_TIMEOUT = 0.2
+
+def _is_sqlite_contention(exc: sqlite3.OperationalError) -> bool:
+    code = getattr(exc, "sqlite_errorcode", None)
+    if code is not None:
+        return (code & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+    return str(exc).lower().startswith(("database is locked", "database table is locked"))
+
+def _wait_db_rows(query, params=(), timeout=_LIVE_READ_TIMEOUT):
+    with closing(sqlite3.connect(DB_PATH, timeout=timeout)) as conn:
+        return conn.execute(query, params).fetchall()
+
+
 def latest_snapshot() -> Dict:
-    cutoff = (utc_now() - timedelta(minutes=15)).isoformat()
-    conn = sqlite3.connect(DB_PATH)
-    cur = conn.cursor()
-    cur.execute(
-        """
+    global _last_good_snapshot_rows
+    now = utc_now()
+    cutoff = (now - timedelta(minutes=15)).isoformat()
+    try:
+        rows = _wait_db_rows("""
         SELECT airport_code, checkpoint, wait_minutes, source, captured_at,
                COALESCE(lane_type, 'STANDARD') AS lane_type
         FROM samples
         WHERE captured_at >= ?
         ORDER BY captured_at DESC
-        """,
-        (cutoff,),
-    )
-    rows = cur.fetchall()
-    conn.close()
+        """, (cutoff,))
+        _last_good_snapshot_rows = tuple(rows)
+    except sqlite3.OperationalError as exc:
+        if not _is_sqlite_contention(exc):
+            raise
+        logger.warning("Live wait database busy; using only still-fresh cached observations.")
+        rows = _last_good_snapshot_rows
     out: Dict[str, List[Dict]] = {}
     seen = set()
     for airport_code, checkpoint, wait_minutes, source, captured_at, lane_type in rows:
+        if captured_at < cutoff:
+            continue
         wait = _arrival_wait_minutes(wait_minutes)
-        if wait is None or _arrival_freshness(captured_at, utc_now()) not in {"live", "aging"}:
+        if wait is None or _arrival_freshness(captured_at, now) not in {"live", "aging"}:
             continue
         if airport_code == "ORD":
             checkpoint = ord_friendly_checkpoint(checkpoint)
@@ -4214,16 +4242,14 @@ def community_wait_for_code(code: str, minutes: int = 30, min_reports: int = 2) 
     layer: no airport can lock it."""
     try:
         cutoff = (utc_now() - timedelta(minutes=minutes)).isoformat()
-        conn = sqlite3.connect(DB_PATH)
-        rows = conn.execute(
+        rows = _wait_db_rows(
             """
             SELECT current_wait, reported_at FROM user_reports
             WHERE airport_code = ? AND reported_at >= ? AND current_wait IS NOT NULL
             ORDER BY reported_at DESC
             """,
             (code, cutoff),
-        ).fetchall()
-        conn.close()
+        )
     except Exception as exc:
         logger.warning("community_wait_for_code failed for %s: %s", code, exc)
         return None
@@ -4269,12 +4295,16 @@ def historical_outage_estimates(code: str, rows: List[Dict], now: Optional[datet
         return None
     local_now = now.astimezone(ZoneInfo(AIRPORT_TIME_ZONES[code]))
     cutoff = now - timedelta(days=30)
-    with closing(sqlite3.connect(DB_PATH)) as conn:
-        samples = conn.execute(
+    try:
+        samples = _wait_db_rows(
             "SELECT wait_minutes, lane_type, checkpoint, captured_at FROM samples "
             "WHERE airport_code = ? AND captured_at >= ? AND captured_at < ?",
             (code, cutoff.isoformat(), now.isoformat()),
-        ).fetchall()
+        )
+    except sqlite3.OperationalError as exc:
+        if not _is_sqlite_contention(exc):
+            raise
+        return None
     groups = {lane: {} for lane in missing}
     for value, lane, checkpoint, timestamp in samples:
         captured = _arrival_datetime(timestamp)
@@ -4566,7 +4596,7 @@ def aggregate_rows_have_samples(rows: List[Dict]) -> bool:
 
 
 def historical_24h_average_for_airport(airport_code: str, days: int = 30, sample_limit: int = 100000) -> List[Dict]:
-    refresh_hourly_aggregates_from_local_samples(airport_code, days=days)
+    # Only the collector advances the backfill cursor; serving history is read-only.
     return read_hourly_aggregate_rows(airport_code, days=days)
 
 
@@ -5718,9 +5748,7 @@ def healthz():
     # A deep DB probe stays available at /healthz?deep=1 for manual diagnostics.
     if request.args.get("deep"):
         try:
-            conn = sqlite3.connect(DB_PATH, timeout=2)
-            conn.execute("SELECT 1")
-            conn.close()
+            _wait_db_rows("SELECT captured_at FROM samples ORDER BY id DESC LIMIT 1", timeout=2)
         except Exception as e:
             return jsonify({"ok": False, "error": str(e)}), 500
     return jsonify({"ok": True, "generated_at": utc_now().isoformat()})

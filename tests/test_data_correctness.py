@@ -291,8 +291,9 @@ class DataCorrectnessTests(unittest.TestCase):
             self.assertEqual(self.m.read_hourly_aggregate_rows("PHL")[12]["samples"], 2)
             partial = self.client.get("/api/history-24h-average?airport=PHL").get_json()
             self.assertTrue(partial["history_backfill_pending"])
-            self.assertEqual(partial["rows"][12]["samples"], 4)
+            self.assertEqual(partial["rows"][12]["samples"], 2)
             # The collection path uses the same cursor, including on retry.
+            self.m.update_hourly_aggregates_for_rows(rows)
             self.m.update_hourly_aggregates_for_rows(rows)
             complete = self.client.get("/api/history-24h-average?airport=PHL").get_json()
             self.assertFalse(complete["history_backfill_pending"])
@@ -300,6 +301,26 @@ class DataCorrectnessTests(unittest.TestCase):
             self.assertEqual(complete["rows"][12]["avg_wait"], 30)
         with sqlite3.connect(self.m.DB_PATH) as conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM samples").fetchone()[0], 5)
+
+    def test_reader_does_not_block_sample_writer(self):
+        reader = sqlite3.connect(self.m.DB_PATH)
+        self.addCleanup(reader.close)
+        self.assertEqual(reader.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+        reader.execute("BEGIN")
+        self.assertEqual(reader.execute("SELECT COUNT(*) FROM samples").fetchone()[0], 0)
+        self.store(self.sample(12))
+        self.assertEqual(reader.execute("SELECT COUNT(*) FROM samples").fetchone()[0], 0)
+        reader.rollback()
+        self.assertEqual(reader.execute("SELECT COUNT(*) FROM samples").fetchone()[0], 1)
+
+    def test_failed_sample_batch_rolls_back_and_releases_writer(self):
+        invalid = self.sample(8)
+        invalid["checkpoint"] = None
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.store(self.sample(12), invalid)
+        self.store(self.sample(19))
+        with sqlite3.connect(self.m.DB_PATH) as reader:
+            self.assertEqual(reader.execute("SELECT wait_minutes FROM samples").fetchall(), [(19.0,)])
 
     def test_collect_now_requires_configured_token(self):
         with patch.object(self.m, "COLLECT_NOW_TOKEN", None):

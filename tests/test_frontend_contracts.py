@@ -1726,8 +1726,9 @@ class FrontendContractTests(unittest.TestCase):
                 {"isDisplayable": True, "name": "A35", "lane": "General", "waitSeconds": None},
             ]}
         }
-        with patch.object(module.requests, "get", return_value=Response(dfw_payload)):
+        with patch.dict(os.environ, {"DFW_API_KEY": "test-only-dfw-key"}), patch.object(module.requests, "get", return_value=Response(dfw_payload)) as get:
             dfw_rows = module.fetch_dfw_rows()
+        self.assertEqual(get.call_args.kwargs["headers"]["Api-Key"], "test-only-dfw-key")
         self.assertEqual(
             [(row["checkpoint"], row["lane_type"], row["wait_minutes"]) for row in dfw_rows],
             [("A12 (General)", "STANDARD", 0.0), ("A21 (TSA Pre)", "PRECHECK", 2.0)],
@@ -2630,12 +2631,16 @@ class FrontendContractTests(unittest.TestCase):
             def json(self):
                 return self.payload
 
-        with patch.object(
+        with patch.dict(os.environ, {"LAS_ZENSORS_TOKEN": "mock-widget-token"}), patch.object(
             self.app_module.requests,
             "get",
             side_effect=[Response(init_payload), Response(update_payload)],
-        ):
+        ) as mock_get:
             rows = self.app_module.fetch_las_rows()
+
+        for call in mock_get.call_args_list:
+            widget_input = json.loads(call.kwargs["params"]["input"])
+            self.assertEqual(widget_input["0"]["token"], "mock-widget-token")
 
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["checkpoint"], "T1 - A/B Gates")
@@ -3338,6 +3343,26 @@ class FrontendContractTests(unittest.TestCase):
             module.ENABLE_ADSENSE = original_ads
             module.ADSENSE_CLIENT = original_client
 
+    def test_migrated_feed_keys_are_required_and_scoped(self):
+        class UpstreamIntercept(Exception):
+            pass
+
+        for airport in ("DFW", "DEN", "EWR", "IAH", "LGA", "MCO"):
+            with self.subTest(airport=airport):
+                name = f"{airport}_API_KEY"
+                collector = getattr(self.app_module, f"fetch_{airport.lower()}_rows")
+                with patch.dict(os.environ, {name: ""}), patch.object(self.app_module.requests, "get") as get:
+                    with self.assertRaisesRegex(RuntimeError, name):
+                        collector()
+                    get.assert_not_called()
+                with patch.dict(os.environ, {name: "test-only-key"}), patch.object(
+                    self.app_module.requests, "get", side_effect=UpstreamIntercept
+                ) as get:
+                    with self.assertRaises(UpstreamIntercept):
+                        collector()
+                    headers = {k.lower(): v for k, v in get.call_args.kwargs["headers"].items()}
+                    self.assertEqual(headers["api-key"], "test-only-key")
+
     def test_mco_collector_preserves_explicit_lane_and_zero_wait(self):
         response = unittest.mock.Mock()
         response.json.return_value = {"data": {"wait_times": [
@@ -3347,7 +3372,7 @@ class FrontendContractTests(unittest.TestCase):
             {"name": "South Standard", "lane": "general", "waitSeconds": None},
             {"name": "Hidden", "isDisplayable": False, "waitSeconds": 60},
         ]}}
-        with patch.object(self.app_module.requests, "get", return_value=response):
+        with patch.dict(os.environ, {"MCO_API_KEY": "test-only-mco-key"}), patch.object(self.app_module.requests, "get", return_value=response):
             rows = self.app_module.fetch_mco_rows()
         self.assertEqual([(row["checkpoint"], row["lane_type"], row["wait_minutes"]) for row in rows], [
             ("West Standard (general)", "STANDARD", 2.0),
